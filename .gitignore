@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Windows install media, binaries, and backups
+*.iso
+*.esd
+*.wim
+*.dll
+*.exe
+*.cab
+*.orig
+*.bak
+*.reg
+*.log
+*.csv
+extracted_iso/
+Win11_*_Patched/
+*Backup*/
+bitlocker_status.txt
