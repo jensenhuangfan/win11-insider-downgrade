@@ -95,7 +95,7 @@ if ($reEnrolled -or $insiderCached.Count -gt 0) {
     }
 }
 
-Write-Host "`n=== 3. AppX / Store Package Health ===" -ForegroundColor Cyan
+Write-Host "`n=== 3. AppX, CBS Frameworks & Clipboard History Health ===" -ForegroundColor Cyan
 $badPkgs = Get-AppxPackage -AllUsers | Where-Object { $_.Status -ne 'Ok' }
 if ($badPkgs) {
     $badPkgs | Select-Object Name, Version, Status | Format-Table -AutoSize
@@ -112,6 +112,74 @@ if ($badPkgs) {
     }
 } else {
     Write-Host "  All AppX packages report Ok." -ForegroundColor Green
+}
+
+# SystemApps CBS frameworks (notably Microsoft.Windows.AugLoop.CBS) can report
+# Status = Ok after an in-place downgrade while missing machine.pckgdep, which
+# causes cbdhsvc (Win+V Clipboard History) to fail AddPackageDependency with 0x80070002.
+$brokenFrameworks = @()
+$sysAppsRoot = Join-Path $env:SystemRoot 'SystemApps'
+$appRepoRoot = Join-Path $env:ProgramData 'Microsoft\Windows\AppRepository\Packages'
+$allInstalledPkgs = Get-AppxPackage -AllUsers
+if (Test-Path $sysAppsRoot) {
+    foreach ($dir in (Get-ChildItem -Path $sysAppsRoot -Directory -ErrorAction SilentlyContinue)) {
+        $manifestPath = Join-Path $dir.FullName 'AppxManifest.xml'
+        if (-not (Test-Path $manifestPath)) { continue }
+        try {
+            [xml]$manifestXml = Get-Content -Path $manifestPath -ErrorAction Stop
+            if ($manifestXml.Package.Properties.Framework -ne 'true') { continue }
+            $fwName = $manifestXml.Package.Identity.Name
+            $matchedPkg = $allInstalledPkgs | Where-Object {
+                $_.Name -eq $fwName -and $_.InstallLocation -and
+                ($_.InstallLocation.TrimEnd('\') -ieq $dir.FullName.TrimEnd('\'))
+            } | Select-Object -First 1
+            if (-not $matchedPkg) {
+                $matchedPkg = $allInstalledPkgs | Where-Object { $_.Name -eq $fwName } | Select-Object -First 1
+            }
+            if ($matchedPkg) {
+                $pckgDepPath = Join-Path (Join-Path $appRepoRoot $matchedPkg.PackageFullName) 'machine.pckgdep'
+                if (-not (Test-Path $pckgDepPath -ErrorAction SilentlyContinue)) {
+                    $brokenFrameworks += [pscustomobject]@{
+                        Name            = $fwName
+                        PackageFullName = $matchedPkg.PackageFullName
+                        ManifestPath    = $manifestPath
+                    }
+                }
+            }
+        } catch {
+            Write-Warning "  Could not inspect framework manifest ${manifestPath}: $($_.Exception.Message)"
+        }
+    }
+}
+
+if ($brokenFrameworks.Count -gt 0) {
+    Write-Warning "Detected CBS framework package(s) missing DynamicDependency metadata (machine.pckgdep):"
+    $brokenFrameworks | Select-Object Name, PackageFullName | Format-Table -AutoSize
+    if ($Fix) {
+        foreach ($fw in $brokenFrameworks) {
+            Write-Host "  Re-registering CBS framework $($fw.Name)..." -ForegroundColor Yellow
+            Add-AppxPackage -Register $fw.ManifestPath -DisableDevelopmentMode -ErrorAction Continue
+        }
+        foreach ($svc in (Get-Service -Name 'cbdhsvc*' -ErrorAction SilentlyContinue)) {
+            Write-Host "  Restarting $($svc.Name)..." -ForegroundColor Yellow
+            Restart-Service -Name $svc.Name -Force -ErrorAction Continue
+        }
+        Get-Process -Name 'TextInputHost' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Write-Host "  CBS frameworks repaired and Clipboard service restarted (test Win + V after copying text)." -ForegroundColor Green
+    } else {
+        Write-Host "  Re-run with -Fix to re-register these CBS frameworks and restart cbdhsvc (fixes Win + V Clipboard History)." -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "  All SystemApps CBS frameworks have valid machine.pckgdep metadata." -ForegroundColor Green
+}
+
+try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime -ErrorAction Stop
+    $null = [Windows.ApplicationModel.DataTransfer.Clipboard, Windows.ApplicationModel.DataTransfer, ContentType = WindowsRuntime]
+    $clipEnabled = [Windows.ApplicationModel.DataTransfer.Clipboard]::IsHistoryEnabled()
+    Write-Host "  Clipboard History Enabled: $clipEnabled"
+} catch {
+    Write-Host "  Clipboard History API check skipped: $($_.Exception.Message)"
 }
 
 Write-Host "`n=== 4. ESENT WebCache Check ===" -ForegroundColor Cyan
